@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from .core import Target, fingerprint, within
+from .core import Target, applicable, fingerprint, reported_identity_conflict, within
 from .errors import FileConflict, StorageError
 from .state import SCHEMA_VERSION, ACTIVE_PHASES, adapt_report, item_status, normalize_pending
 
@@ -206,27 +206,55 @@ class Store:
                 result.append(self._summary(self._active[path.stem]) if path.stem in self._active else entry["summary"])
             return sorted(result, key=lambda r: r.get("updated", r["created"]), reverse=True)
 
-    def report_page(self, run_id, page=1, page_size=100, query="", status="", kind="", rule_set="", ids_only=False):
+    def _report_view(self, run_id):
+        """Shared read-only view. Callers hold _report_lock while fetching and projecting rows."""
         self.validate_run_id(run_id)
+        path = self.directory / "runs" / (run_id + ".json")
+        if not path.exists():
+            raise ValueError("运行记录不存在")
+        if run_id in self._active:
+            return self._active[run_id]
+        signature = self._signature(path)
+        if not self._view_cache or self._view_cache[:2] != (run_id, signature):
+            self._view_cache = (run_id, signature, self.report(run_id))
+        return self._view_cache[2]
+
+    def report_item(self, run_id, item_id):
+        """Read only. A worker saving changes must load the complete report with report()."""
+        with self._report_lock:
+            run = self._report_view(run_id)
+            item = next((i for i in run["items"] if i["id"] == item_id), None)
+            if item is None:
+                raise ValueError("这条运行记录中没有该条目")
+            return copy.deepcopy({"id": run_id, "set_ids": run.get("set_ids", []),
+                                  "dry_run": run.get("dry_run", True), "items": [item]})
+
+    def report_page(self, run_id, page=1, page_size=100, query="", status="", kind="", rule_set="", ids_only=False,
+                    config=None):
         page_size = max(1, min(page_size, 100))
         with self._report_lock:
-            path = self.directory / "runs" / (run_id + ".json")
-            if not path.exists():
-                raise ValueError("运行记录不存在")
-            signature = self._signature(path)
-            if run_id in self._active:
-                run = self._active[run_id]
-            elif not self._view_cache or self._view_cache[:2] != (run_id, signature):
-                self._view_cache = (run_id, signature, self.report(run_id))
-                run = self._view_cache[2]
-            else:
-                run = self._view_cache[2]
+            run = self._report_view(run_id)
             needle = query.casefold()
+            run_sets = run.get("set_ids", [])
+            scope = next((s for s in config.rule_sets if s.id == rule_set), None) if config and rule_set else None
+
+            def in_scope(item):
+                if any(h["set"] == rule_set for h in item.get("hits", [])):
+                    return True
+                if "conflict_set_ids" in item:
+                    return rule_set in item["conflict_set_ids"]
+                # Older reports recorded only the sets selected for the whole run.
+                if not item.get("conflicts") or rule_set not in run_sets:
+                    return False
+                if len(run_sets) == 1:
+                    return True
+                return scope is not None and applicable(Target(**{"root": "", "media": "", **item["target"]}), scope)
+
             items = [i for i in run["items"] if
                      (not needle or needle in i["target"]["path"].casefold()) and
                      (not status or i["status"] == status) and
                      (not kind or i["target"]["kind"] == kind) and
-                     (not rule_set or any(h["set"] == rule_set for h in i["hits"]))]
+                     (not rule_set or in_scope(i))]
             if ids_only:
                 return {"ids": [i["id"] for i in items]}
             total = len(items)
@@ -234,8 +262,17 @@ class Store:
             result = {k: v for k, v in run.items() if k not in {"items", "errors"}}
             # Internal signatures, fingerprints and requirements are needed only by workers.
             fields = ("id", "target", "status", "hits", "remaining_hits", "remaining_assets", "conflicts",
-                      "translation_conflict", "actions", "results", "sync", "needs_recheck", "emby_mode")
-            result.update(items=[{k: i[k] for k in fields if k in i} for i in items[(page-1)*page_size:page*page_size]],
+                      "translation_conflict", "actions", "results", "sync", "needs_recheck", "emby_mode",
+                      "identity_confirmation")
+            rows = []
+            for item in items[(page-1)*page_size:page*page_size]:
+                row = {k: item[k] for k in fields if k in item}
+                if item.get("conflicts"):
+                    pair = reported_identity_conflict(item)
+                    if pair:
+                        row["identity_conflict"] = pair
+                rows.append(row)
+            result.update(items=rows,
                           page=page, page_size=page_size, total=total, item_count=len(run["items"]),
                           statuses=sorted({i["status"] for i in run["items"]}),
                           errors=run.get("errors", [])[:100], error_count=len(run.get("errors", [])))

@@ -36,6 +36,7 @@ class Engine:
         self.thread = None
         self.live = {"busy": False, "run_id": None, "error": ""}
         self._accounting = {}
+        self.identity_tokens = {}
         self.translation = TranslationBridge(self.source, self.store, self.stop)
         self.store.recover_interrupted()
 
@@ -144,6 +145,9 @@ class Engine:
                 self.store.release(self.live["run_id"])
             self.lock.release()
 
+    def inspector(self, config, cache=None, translation=None):
+        return Inspector(config, cache, translation, self.store.read("identity_confirmations", {}))
+
     def scoped(self, set_ids):
         config = self.config.model_copy(deep=True)
         if set_ids is not None:
@@ -212,7 +216,7 @@ class Engine:
         if not any(s.enabled and s.roots for s in config.rule_sets):
             raise ValueError("请配置至少一个启用的规则集和检查目录")
         report = self.new_report(config, dry_run)
-        inspector = Inspector(config, self.store.read("cache", {}), self.translation)
+        inspector = self.inspector(config, self.store.read("cache", {}), self.translation)
         ignored = self.store.read_state("ignored")
         pending = self.store.read_state("pending_sync")
         emby = self.emby_factory(config) if report["emby_enabled"] and config.emby_servers and self.emby_factory else None
@@ -254,7 +258,8 @@ class Engine:
                 raise CandidateRejected("候选 NFO 身份或季集编号冲突", {"conflicts": conflicts})
             old, _ = inspector.xml(target.nfo())
             old_ids, new_ids = identities(old), identities(xml)
-            if any(k in new_ids and v != new_ids[k] for k, v in old_ids.items()):
+            if (item.get("identity_confirmation") and old_ids != new_ids
+                    or any(k in new_ids and v != new_ids[k] for k, v in old_ids.items())):
                 raise CandidateRejected("候选 NFO 媒体身份发生变化", {"expected_ids": old_ids, "actual_ids": new_ids})
             if (item.get("translation") or {}).get("mode") == "patch":
                 return  # Partial text edits do not claim to repair unrelated NFO fields.
@@ -438,7 +443,7 @@ class Engine:
         report = self.store.report(run_id)
         self.live["run_id"] = run_id
         config = self.scoped(report["set_ids"])
-        inspector = Inspector(config, self.store.read("cache", {}), self.translation)
+        inspector = self.inspector(config, self.store.read("cache", {}), self.translation)
         attempts, ignored = self.store.read_state("attempts"), self.store.read_state("ignored")
         report.update(status="repairing", phase="repairing", outcome="running", dry_run=False, exit_reason="", batches=0)
         self.save(report, force=True)
@@ -589,6 +594,15 @@ class Engine:
             key = item["id"] + ":" + server
             old = pending.get(key, {})
             receipt = receipts.get(key, {})
+            old_ids = (old.get("local") or {}).get("ids") or {}
+            if any(item["local"]["ids"].get(k) != v for k, v in old_ids.items()):
+                if old.get("results", {}).keys() - results.keys():
+                    sync = {**old["sync"], "server": server, "status": "needs_recheck",
+                            "message": "待同步内容属于原媒体身份，已暂停合并。请核对待同步记录后再刷新。"}
+                    old.update(sync=sync, status=sync["status"], updated=time.time())
+                    item["sync"] = [s for s in item["sync"] if s.get("server") != server] + [sync]
+                    continue
+                old = {}
             merged = {**old.get("results", {}), **results}
             if "nfo" in results and results["nfo"].get("changed_fields") is not None:
                 new_fields = set(results["nfo"]["changed_fields"])
@@ -653,7 +667,7 @@ class Engine:
                 for backup in backups:
                     ctx = backup.get("context", {})
                     if ctx.get("target") and Target(**ctx["target"]).key == key:
-                        inspector = Inspector(self.scoped(ctx.get("set_ids", [])))
+                        inspector = self.inspector(self.scoped(ctx.get("set_ids", [])))
                         item = inspector.inspect(Target(**ctx["target"]))
                         if item and item["legacy_signature"] == entry.get("signature"):
                             matches.append((item, ctx.get("set_ids", [])))
@@ -698,12 +712,15 @@ class Engine:
             return paused("paused", "Emby 服务未配置或已移除")
         key = tuple(entry.get("set_ids", []))
         if key not in inspectors:
-            inspectors[key] = Inspector(config)
+            inspectors[key] = self.inspector(config)
         inspector = inspectors[key]
         target = reclassify(Target(**entry["target"]), self.source.parse)
         current = inspector.inspect(target) if target is not None else None
         if not current or current["conflicts"]:
             return paused("needs_recheck", "目标已离开规则范围或媒体层级存在冲突")
+        previous_ids = (entry.get("local") or {}).get("ids") or {}
+        if any(current["local"]["ids"].get(k) != v for k, v in previous_ids.items()):
+            return paused("needs_recheck", "媒体来源 ID 已变化，请重新巡检")
         if current["emby_mode"] == "off" and not entry.get("force"):
             return paused("paused", "当前规则已关闭 Emby 联动")
         for result in entry.get("results", {}).values():
@@ -839,7 +856,7 @@ class Engine:
         if not entry:
             raise ValueError("备份不存在")
         config = self.scoped(entry["context"]["set_ids"])
-        inspector = Inspector(config)
+        inspector = self.inspector(config)
         target = reclassify(Target(**entry["context"]["target"]), self.source.parse)
         item = inspector.inspect(target) if target is not None else None
         if item is None or item["conflicts"]:
@@ -848,7 +865,10 @@ class Engine:
         if self.stop.is_set():
             return self.done(report, "stop")
         self.store.restore(backup_id, self.config, report["id"])
-        if entry["asset"] == "nfo": self.translation.restored(entry["path"])
+        if entry["asset"] == "nfo":
+            self.translation.restored(entry["path"])
+            if inspector.confirmations.pop(target.key, None):
+                self.store.write("identity_confirmations", inspector.confirmations)
         inspector.invalidate(entry["path"])
         item = inspector.inspect(target)
         data = Path(entry["path"]).read_bytes()
@@ -856,17 +876,18 @@ class Engine:
                            "version": hashlib.sha256(data).hexdigest(), "file_signature": fingerprint(entry["path"])}}
         item["stable"] = True
         item["force_sync"] = sync
-        self.queue_sync(item, report, config, force=sync)
+        if not item["conflicts"]:
+            self.queue_sync(item, report, config, force=sync)
         item["status"] = item_status(item)
         report["items"].append(item)
         self.save(report, force=True)
-        return self.refresh(report["id"]) if sync and not self.stop.is_set() else self.done(report)
+        return self.refresh(report["id"]) if sync and not item["conflicts"] and not self.stop.is_set() else self.done(report)
 
     def ignore(self, run_id, ids, undo):
         report = self.store.report(run_id)
         self.live["run_id"] = run_id
         ignored = self.store.read_state("ignored")
-        inspector = Inspector(self.scoped(report["set_ids"]))
+        inspector = self.inspector(self.scoped(report["set_ids"]))
         selected = set(ids)
         for index, previous in enumerate(report["items"]):
             if previous["id"] not in selected:

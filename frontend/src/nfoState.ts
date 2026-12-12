@@ -129,7 +129,15 @@ async function deleteRuns() {
   } finally {deleting.value=false}
 }
 async function save() {if(!cfg.value||saving.value)return;saving.value=true;try{const snapshot=JSON.stringify(cfg.value);await props.api.post(url('settings'),JSON.parse(snapshot));savedConfig.value=snapshot;notice.value='配置已保存'}finally{saving.value=false}}
-async function start(operation:string, extra:Record<string,unknown>={}) {await props.api.post(url('start'),{operation,run_id:['run','inspect','restore','refresh_pending'].includes(operation)?null:report.value?.id,...extra});selected.value=[];if(['run','inspect','restore','refresh_pending'].includes(operation)){followNewRun=true;viewRunId.value='';report.value=undefined}tab.value='results';await poll()}
+async function start(operation:string, extra:Record<string,unknown>={}) {
+  const fresh = ['run','inspect','restore','refresh_pending'].includes(operation)
+  await props.api.post(url('start'),{operation,run_id:fresh?null:report.value?.id,...extra})
+  const ignored = operation==='ignore' && Array.isArray(extra.ids) ? new Set(extra.ids) : null
+  selected.value = ignored ? selected.value.filter(id=>!ignored.has(id)) : []
+  if(fresh){followNewRun=true;viewRunId.value='';report.value=undefined}
+  tab.value='results'
+  await poll()
+}
 async function removePending() {
   const count=await pending.deletePending()
   notice.value=`已移出 ${count} 项待同步任务`

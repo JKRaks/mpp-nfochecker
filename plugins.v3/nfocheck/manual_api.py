@@ -12,9 +12,10 @@ from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.deps import get_current_active_manage_user
-from .core import ROOT_TAGS, identities
+from .core import ROOT_TAGS, identities, tmdb_ids
 from .errors import CandidateRejected, FileConflict, SourceUnavailable, StorageError, TaskStopped, safe_message
-from .manual import IMAGE_LIMIT, NFO_LIMIT, ManualRepair, read_asset, tmdb_ids, xml_document, xml_root
+from .identity import IdentityReview
+from .manual import IMAGE_LIMIT, NFO_LIMIT, ManualRepair, read_asset, xml_document, xml_root
 
 
 IMAGE_TYPES = {"JPEG": "image/jpeg", "PNG": "image/png", "WEBP": "image/webp", "BMP": "image/bmp"}
@@ -25,12 +26,29 @@ def utf8_declaration(text):
     return XML_ENCODING.sub(lambda m: m[1] + m[2] + "UTF-8" + m[2], text, count=1)
 
 
-class ManualTarget(BaseModel):
+class ReportTarget(BaseModel):
     model_config = ConfigDict(extra="forbid")
     run_id: str = Field(min_length=32, max_length=32)
     item_id: str = Field(min_length=1, max_length=128)
-    asset: str = Field(min_length=1, max_length=40)
     version: str = Field(min_length=1, max_length=256)
+
+
+class IdentityLookup(ReportTarget):
+    tmdb_id: str = Field(pattern=r"^[1-9][0-9]{0,31}$")
+
+
+class IdentityChoice(IdentityLookup):
+    mode: Literal["keep", "revoke", "patch", "replace"]
+    token: str | None = Field(default=None, min_length=32, max_length=32)
+
+
+class IdentitySave(IdentityChoice):
+    preview_token: str = Field(min_length=32, max_length=32)
+    confirmed: Literal[True]
+
+
+class ManualTarget(ReportTarget):
+    asset: str = Field(min_length=1, max_length=40)
 
 
 class ManualTmdbLookup(ManualTarget):
@@ -203,6 +221,28 @@ def read_engine(plugin):
 
 
 class ManualAPI:
+    def api_identity_detail(self, run_id: str, item_id: str, user=Depends(get_current_active_manage_user)):
+        with read_engine(self) as engine:
+            review = IdentityReview(engine, run_id, item_id)
+            return {**review.detail(), "nfo": xml_text(review.original)}
+
+    def api_identity_candidate(self, payload: IdentityLookup, user=Depends(get_current_active_manage_user)):
+        with read_engine(self) as engine:
+            review = IdentityReview(engine, payload.run_id, payload.item_id, payload.version)
+            return review.candidate(payload.tmdb_id)
+
+    def api_identity_preview(self, payload: IdentityChoice, user=Depends(get_current_active_manage_user)):
+        with read_engine(self) as engine:
+            review = IdentityReview(engine, payload.run_id, payload.item_id, payload.version)
+            prepared = review.prepare(payload)
+            response = review.preview(prepared)
+            if prepared.data != review.original:
+                response["nfo"] = xml_text(prepared.data)
+            return response
+
+    def api_identity_save(self, payload: IdentitySave, user=Depends(get_current_active_manage_user)):
+        return self._save_asset(payload)
+
     def api_manual_detail(self, run_id: str, item_id: str, asset: str,
                           user=Depends(get_current_active_manage_user)):
         with read_engine(self) as engine:
@@ -237,6 +277,9 @@ class ManualAPI:
             return repair.preview(payload.prepare(repair))
 
     def api_manual_save(self, payload: ManualInput, user=Depends(get_current_active_manage_user)):
+        return self._save_asset(payload)
+
+    def _save_asset(self, payload):
         with self._lifecycle_lock:
             engine = self.engine
             if not engine.config.enabled:
@@ -248,14 +291,19 @@ class ManualAPI:
         handed_off = False
         try:
             with manual_errors():
-                repair = ManualRepair(engine, payload.run_id, payload.item_id, payload.asset)
-                prepared = payload.prepare(repair)
+                identity = isinstance(payload, IdentitySave)
+                if identity:
+                    repair = IdentityReview(engine, payload.run_id, payload.item_id, payload.version, read_only=False)
+                    prepared = repair.prepare(payload)
+                else:
+                    repair = ManualRepair(engine, payload.run_id, payload.item_id, payload.asset)
+                    prepared = payload.prepare(repair)
                 try:
-                    result = repair.save(prepared)
+                    result = repair.save(prepared, payload.preview_token) if identity else repair.save(prepared)
                 except (OSError, StorageError) as exc:
                     try:
                         written = prepared.data != repair.original and read_asset(
-                            repair.path, NFO_LIMIT if payload.asset == "nfo" else IMAGE_LIMIT) == prepared.data
+                            repair.path, NFO_LIMIT if repair.asset == "nfo" else IMAGE_LIMIT) == prepared.data
                     except (OSError, ValueError):
                         written = False
                     if written:

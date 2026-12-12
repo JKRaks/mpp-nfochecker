@@ -57,7 +57,7 @@ class NfoCheck(_PluginBase, ManualAPI):
     plugin_name = "元数据巡检"
     plugin_desc = "按多套规则巡检 NFO 与图片，选择性补刮并通知 Emby 刷新。"
     plugin_icon = "https://raw.githubusercontent.com/JKRaks/mpp-nfochecker/main/plugins.v3/nfocheck/icon.png"
-    plugin_version = "1.3.1"
+    plugin_version = "1.4.0"
     _lifecycle_lock = threading.RLock()
     plugin_author = "NfoCheck Contributors"
     author_url = ""
@@ -166,7 +166,8 @@ class NfoCheck(_PluginBase, ManualAPI):
     def api_report(self, run_id: str, page: int = 1, page_size: int = 100, query: str = "", status: str = "",
                    kind: str = "", rule_set: str = "", ids_only: bool = False, user=Depends(get_current_active_manage_user)):
         try:
-            return self.engine.store.report_page(run_id, page, page_size, query, status, kind, rule_set, ids_only)
+            return self.engine.store.report_page(run_id, page, page_size, query, status, kind, rule_set, ids_only,
+                                                 config=self.engine.config)
         except ValueError as exc:
             raise HTTPException(404, str(exc)) from exc
 
@@ -267,6 +268,10 @@ class NfoCheck(_PluginBase, ManualAPI):
             ("manual_candidates_by_tmdb", self.api_manual_candidates_by_tmdb, "POST", dict),
             ("manual_preview", self.api_manual_preview, "POST", dict),
             ("manual_save", self.api_manual_save, "POST", dict),
+            ("identity_detail", self.api_identity_detail, "GET", dict),
+            ("identity_candidate", self.api_identity_candidate, "POST", dict),
+            ("identity_preview", self.api_identity_preview, "POST", dict),
+            ("identity_save", self.api_identity_save, "POST", dict),
         ]
         return [{"path": "/" + name, "endpoint": endpoint, "methods": [method], "auth": "bear", "summary": name,
                  "response_model": model}
