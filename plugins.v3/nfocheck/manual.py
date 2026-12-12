@@ -12,8 +12,8 @@ from xml.parsers.expat import ExpatError
 from PIL import Image
 
 from .config import ASSETS
-from .core import (IMAGE_EXTS, ROOT_TAGS, Inspector, Target, applicable, digest,
-                   fingerprint, identities, image_info, reclassify, within)
+from .core import (IMAGE_EXTS, ROOT_TAGS, Target, applicable, digest,
+                   fingerprint, identities, image_info, reclassify, tmdb_ids, within)
 from .errors import CandidateRejected, FileConflict, TaskStopped
 from .state import item_status
 
@@ -52,24 +52,6 @@ def children(root, tag):
     if tag == TMDB_FIELD:
         return [node for node in children(root, "uniqueid") if node.getAttribute("type").strip().lower() == "tmdb"]
     return [node for node in root.childNodes if node.nodeType == Node.ELEMENT_NODE and node.tagName == tag]
-
-
-def tmdb_ids(xml):
-    """Read both local representations without allowing one to hide a conflicting ID."""
-    typed = [el for el in xml.findall("uniqueid") if (el.get("type") or "").strip().lower() == "tmdb"]
-    legacy = xml.findall("tmdbid")
-    if len(typed) > 1 or len(legacy) > 1 or any(len(el) for el in typed + legacy):
-        raise CandidateRejected("TMDB ID 有重复节点或子元素，无法确定该使用哪一项")
-    if typed and typed[0].get("type").lower() != "tmdb":
-        raise CandidateRejected("TMDB 节点的 type 属性带有多余空格，请先核对文件")
-    primary = (typed[0].text or "").strip() if typed else ""
-    compatible = (legacy[0].text or "").strip() if legacy else ""
-    for value in (primary, compatible):
-        if value and not re.fullmatch(r"[1-9][0-9]*", value):
-            raise CandidateRejected("NFO 中已有无效的 TMDB ID，请先核对文件")
-    if primary and compatible and primary != compatible:
-        raise CandidateRejected("NFO 中的 TMDB 来源 ID 与兼容字段 tmdbid 不一致")
-    return primary, compatible
 
 
 def eligible(result):
@@ -153,13 +135,13 @@ class Prepared:
     imported: bool = False
 
 
-class ManualRepair:
+class ReportAsset:
     """Use within the same engine lock for lookup, validation and commit."""
 
-    def __init__(self, engine, run_id, item_id, asset):
+    def __init__(self, engine, run_id, item_id, asset, *, read_only=False):
         self.engine = engine
         self.asset = asset
-        self.report = engine.store.report(run_id)
+        self.report = engine.store.report_item(run_id, item_id) if read_only else engine.store.report(run_id)
         self.index = next((i for i, it in enumerate(self.report["items"]) if it["id"] == item_id), None)
         if self.index is None:
             raise ValueError("这条运行记录中没有该条目")
@@ -177,10 +159,7 @@ class ManualRepair:
         self.target = target
         if asset != "nfo" and asset not in ASSETS[target.kind]:
             raise ValueError("此媒体层级不支持该资产")
-        result = old.get("results", {}).get(asset, {})
-        if not eligible(result):
-            raise ValueError("该资产没有需要手动处理的刮削结果")
-        self.inspector = Inspector(self.config, translation=engine.translation)
+        self.inspector = engine.inspector(self.config, translation=engine.translation)
         self.path = target.nfo() if asset == "nfo" else Path(engine.source.destination(
             target, asset, asset + (".png" if asset in {"logo", "clearart", "disc"} else ".jpg")))
         self._check_destination()
@@ -188,12 +167,73 @@ class ManualRepair:
         self.original = read_asset(self.path, NFO_LIMIT if asset == "nfo" else IMAGE_LIMIT)
         if fingerprint(self.path) != self.expected:
             raise FileConflict("读取时文件发生变化，请重新打开")
+
+    def _check_ignored(self):
+        ignored = self.engine.store.read_state("ignored").get(self.target.key, {})
+        if ignored and (ignored.get("legacy") or ignored.get("signature") == self.current["ignore_signature"]):
+            raise FileConflict("请先取消忽略，再处理这个条目")
+
+    def _check_destination(self):
+        target = self.target
+        parents = {target.directory().resolve()}
+        if self.asset != "nfo" and target.kind == "season":
+            parents.add(Path(target.series).resolve())
+        if self.path.parent.resolve() not in parents or self.path.is_symlink():
+            raise FileConflict("文件不在该媒体目录内，或是符号链接")
+        if self.asset != "nfo" and self.path.suffix.lower() not in IMAGE_EXTS:
+            raise FileConflict("未找到受支持的图片目标路径")
+        if not any(applicable(target, rs) and any(within(self.path, root) for root in rs.roots)
+                   and not any(within(self.path, path) for path in rs.excludes)
+                   and not (rs.exclude_regex and re.search(rs.exclude_regex, str(self.path)))
+                   for rs in self.config.rule_sets):
+            raise FileConflict("文件不在启用的规则范围内")
+
+    def _commit(self, prepared, saved_hash):
+        engine, report = self.engine, self.report
+        if self.asset == "nfo":
+            # Persist protection before publishing the file, including a crash between the two writes.
+            policies = engine.store.read("manual_nfo", {})
+            previous = policies.get(str(self.path), {})
+            policy = copy.deepcopy(previous) or {"fields": {}, "imports": []}
+            for key, diff in prepared.diff.items():
+                versions = policy["fields"].setdefault(key, [])
+                checksum = digest(diff["after"])
+                if checksum not in versions:
+                    versions.append(checksum)
+            old_hash = hashlib.sha256(self.original).hexdigest() if self.original is not None else None
+            if prepared.imported or old_hash in policy["imports"]:
+                if saved_hash not in policy["imports"]:
+                    policy["imports"].append(saved_hash)
+            policies[str(self.path)] = policy
+            engine.store.write("manual_nfo", policies)
+        try:
+            backup, changed = engine.store.commit(self.path, prepared.data, self.asset, self.config.backup,
+                                                   report["id"], self.expected,
+                                                   {"target": self.current["target"], "set_ids": report["set_ids"]})
+        except Exception:
+            if self.asset == "nfo" and read_asset(self.path, NFO_LIMIT) != prepared.data:
+                if previous:
+                    policies[str(self.path)] = previous
+                else:
+                    policies.pop(str(self.path), None)
+                engine.store.write("manual_nfo", policies)
+            raise
+        if read_asset(self.path, NFO_LIMIT if self.asset == "nfo" else IMAGE_LIMIT) != prepared.data:
+            raise FileConflict("保存后文件已被其他任务修改，请重新巡检")
+        return backup, changed
+
+
+class ManualRepair(ReportAsset):
+    def __init__(self, engine, run_id, item_id, asset):
+        super().__init__(engine, run_id, item_id, asset)
+        old = self.previous
+        result = old.get("results", {}).get(asset, {})
+        if not eligible(result):
+            raise ValueError("该资产没有需要手动处理的刮削结果")
         self.current = engine.current_item(old, self.inspector)
         if self.current.get("status") == "excluded" or self.current.get("conflicts") or self.current.get("translation_conflict") and asset == "nfo":
             raise FileConflict("目标不在范围内，或媒体身份、翻译规则存在冲突")
-        ignored = engine.store.read_state("ignored").get(item_id, {})
-        if ignored and (ignored.get("legacy") or ignored.get("signature") == self.current["ignore_signature"]):
-            raise FileConflict("请先取消忽略，再处理这个条目")
+        self._check_ignored()
         same_rule = (self.current["asset_signatures"].get(asset)
                      and self.current["asset_signatures"].get(asset) == old.get("asset_signatures", {}).get(asset))
         if asset not in self.current["remaining_assets"] and not (same_rule and result.get("translation_pending_fields")):
@@ -213,21 +253,6 @@ class ManualRepair:
                 self.xml = xml_root(self.original)
             except ValueError:
                 pass
-
-    def _check_destination(self):
-        target = self.target
-        parents = {target.directory().resolve()}
-        if self.asset != "nfo" and target.kind == "season":
-            parents.add(Path(target.series).resolve())
-        if self.path.parent.resolve() not in parents or self.path.is_symlink():
-            raise FileConflict("文件不在该媒体目录内，或是符号链接")
-        if self.asset != "nfo" and self.path.suffix.lower() not in IMAGE_EXTS:
-            raise FileConflict("未找到受支持的图片目标路径")
-        if not any(applicable(target, rs) and any(within(self.path, root) for root in rs.roots)
-                   and not any(within(self.path, path) for path in rs.excludes)
-                   and not (rs.exclude_regex and re.search(rs.exclude_regex, str(self.path)))
-                   for rs in self.config.rule_sets):
-            raise FileConflict("文件不在启用的规则范围内")
 
     def _reasons(self, current):
         return [reason for hit in current["remaining_hits"] if self.asset in hit.get("actions", [])
@@ -429,36 +454,7 @@ class ManualRepair:
             raise FileConflict("文件发生变化，请重新打开")
         if not response["changed"]:
             return {**response, "sync": [], "run_id": report["id"], "_queued_keys": set(), "message": "内容相同，文件没有变化"}
-        if self.asset == "nfo":
-            # Persist protection before publishing the file, including a crash between the two writes.
-            policies = engine.store.read("manual_nfo", {})
-            previous = policies.get(str(self.path), {})
-            policy = copy.deepcopy(previous) or {"fields": {}, "imports": []}
-            for key, diff in prepared.diff.items():
-                versions = policy["fields"].setdefault(key, [])
-                checksum = digest(diff["after"])
-                if checksum not in versions:
-                    versions.append(checksum)
-            old_hash = hashlib.sha256(self.original).hexdigest() if self.original is not None else None
-            if prepared.imported or old_hash in policy["imports"]:
-                if saved_hash not in policy["imports"]:
-                    policy["imports"].append(saved_hash)
-            policies[str(self.path)] = policy
-            engine.store.write("manual_nfo", policies)
-        try:
-            backup, changed = engine.store.commit(self.path, prepared.data, self.asset, self.config.backup,
-                                                   report["id"], self.expected,
-                                                   {"target": self.current["target"], "set_ids": report["set_ids"]})
-        except Exception:
-            if self.asset == "nfo" and read_asset(self.path, NFO_LIMIT) != prepared.data:
-                if previous:
-                    policies[str(self.path)] = previous
-                else:
-                    policies.pop(str(self.path), None)
-                engine.store.write("manual_nfo", policies)
-            raise
-        if read_asset(self.path, NFO_LIMIT if self.asset == "nfo" else IMAGE_LIMIT) != prepared.data:
-            raise FileConflict("保存后文件已被其他任务修改，请重新巡检")
+        backup, changed = self._commit(prepared, saved_hash)
         engine.translation.cache.clear()
         self.inspector.invalidate(self.path)
         fresh = self.inspector.inspect(self.target)

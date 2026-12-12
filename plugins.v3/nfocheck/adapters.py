@@ -4,12 +4,11 @@ from pathlib import Path
 import re
 import xml.etree.ElementTree as ET
 from requests.exceptions import RequestException
-from .core import ALIASES, ROOT_TAGS, image_candidates, identities, parse_nfo, fingerprint
+from .core import ALIASES, ROOT_TAGS, TMDB_MARKER, image_candidates, identities, parse_nfo, fingerprint, tmdb_ids
 from .errors import SourceUnavailable, TaskStopped
 
 
 def _nfo_tmdb_id(xml):
-    from .manual import tmdb_ids
     primary, compatible = tmdb_ids(xml)
     return primary or compatible
 
@@ -81,9 +80,17 @@ class MoviePilotSource:
             if source:
                 info = self.media.recognize_media(meta=meta, media_source=source, media_id=ids[name])
                 break
+        # A confirmed local ID may deliberately differ from the directory. Falling
+        # back to path recognition here could silently select another work's images.
+        location = target.series if target.kind in {"season", "episode"} else target.path
+        markers = TMDB_MARKER.findall(location)
+        if ids.get("tmdb") and markers and set(markers) != {ids["tmdb"]}:
+            from app.sdk.media import resolve_media_identity
+            actual, value = resolve_media_identity(media=info) if info else (None, None)
+            if actual != normalize_media_source("tmdb") or str(value) != ids["tmdb"] or info.type != meta.type:
+                raise SourceUnavailable("无法按已确认的 NFO 编号识别媒体，已停止按路径刮削")
         if info is None:
-            path = target.series if target.kind in {"season", "episode"} else target.path
-            context = self.media.recognize_by_path(str(path))
+            context = self.media.recognize_by_path(str(location))
             info = context.media_info if context else None
         if info is None:
             raise SourceUnavailable("官方识别未找到媒体身份")
@@ -113,6 +120,10 @@ class MoviePilotSource:
         return result
 
     def iter_tmdb_nfo(self, target, tmdb_id: str, stop):
+        data, _ = self.lookup_tmdb_nfo(target, tmdb_id, stop)
+        yield target.nfo(), data
+
+    def lookup_tmdb_nfo(self, target, tmdb_id: str, stop):
         """Look up an explicitly selected identity without using the current run's recognition."""
         from app.sdk.media import MetaInfoPath, normalize_media_source, resolve_media_identity
         from app.schemas.types import MediaType
@@ -178,7 +189,9 @@ class MoviePilotSource:
             data = ET.tostring(xml, encoding="utf-8", xml_declaration=True)
         elif candidate_id != tmdb_id:
             raise SourceUnavailable("返回的 NFO 未包含当前媒体层级的指定 TMDB ID")
-        yield target.nfo(), data
+        details = getattr(info, "tmdb_info", None)
+        poster = (details.get("poster_path") if isinstance(details, dict) else None) or getattr(info, "poster_path", "")
+        return data, poster
 
     def iter_candidates(self, target, asset, stop):
         from app.sdk.network import RequestUtils

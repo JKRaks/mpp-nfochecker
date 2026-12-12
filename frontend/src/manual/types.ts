@@ -1,4 +1,4 @@
-import type {SyncResult} from '../types'
+import type {IdentityPair, SyncResult} from '../types'
 
 interface Dimensions {width: number; height: number}
 
@@ -32,4 +32,45 @@ export interface ManualResult {
   remaining_reasons: string[]
   sync: SyncResult[]
   message: string
+}
+
+export interface IdentityMedia {
+  tmdb_id: string
+  title: string
+  originaltitle: string
+  year: string
+  premiered: string
+  plot: string
+  ids: Record<string, string>
+  poster?: string
+}
+export interface IdentityDetail extends IdentityPair {
+  version: string
+  path: string
+  kind: string
+  nfo: string
+  local: IdentityMedia
+  backup: boolean
+  confirmed: boolean
+  emby_mode: string
+}
+export interface IdentityCandidate {
+  media: IdentityMedia
+  token: string
+  can_patch: boolean
+  patch_reason: string
+}
+export type IdentityMode = 'keep' | 'revoke' | 'replace' | 'patch'
+export interface IdentityPreview {
+  preview_token: string
+  fields: Record<string, {before: string; after: string}>
+  nfo?: string
+  remaining_reasons: string[]
+  message: string
+  backup: boolean
+}
+export interface IdentityResult extends ManualResult {
+  status: string
+  backup_id?: string | null
+  tmdb_id: string
 }

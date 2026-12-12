@@ -11,7 +11,7 @@ from pathlib import Path
 from PIL import Image
 from .config import ASSETS, Config
 from .fields import FIELD_LABELS
-from .errors import TaskStopped
+from .errors import CandidateRejected, TaskStopped
 
 VIDEO_EXTS = {".strm", ".mkv", ".mp4", ".avi", ".mov", ".ts", ".m2ts", ".wmv", ".iso", ".mpg", ".mpeg"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tbn"}
@@ -19,6 +19,8 @@ ALIASES = {"poster": ["poster", "folder"], "backdrop": ["backdrop", "fanart", "b
            "logo": ["logo", "clearlogo"], "disc": ["disc", "cdart"], "banner": ["banner"],
            "thumb": ["thumb", "landscape"], "landscape": ["landscape", "thumb"], "clearart": ["clearart"]}
 ROOT_TAGS = {"movie": "movie", "tv": "tvshow", "season": "season", "episode": "episodedetails"}
+TMDB_CONFLICT = "NFO TMDB ID 与路径标记冲突"
+TMDB_MARKER = re.compile(r"\{tmdb[-=]([^{}]*)\}", re.IGNORECASE)
 
 
 def digest(value):
@@ -60,7 +62,7 @@ def identities(xml):
         if value:
             values.setdefault(name, value)
     return {k: v for k, v in values.items() if v.lower() not in {"none", "null", "0", "unknown"}
-            and (k not in {"tmdb", "tvdb", "douban", "bangumi"} or (v.isdigit() and int(v) > 0))}
+            and (k not in {"tmdb", "tvdb", "douban", "bangumi"} or (v.isascii() and v.isdigit() and v.strip("0")))}
 
 
 @dataclass
@@ -89,6 +91,86 @@ class Target:
 
     def directory(self):
         return Path(self.path) if self.kind in {"tv", "season"} else Path(self.path).parent
+
+
+def tmdb_ids(xml):
+    """Read both local representations without allowing one to hide a conflicting ID."""
+    typed = [el for el in xml.findall("uniqueid") if (el.get("type") or "").strip().lower() == "tmdb"]
+    legacy = xml.findall("tmdbid")
+    if len(typed) > 1 or len(legacy) > 1 or any(len(el) for el in typed + legacy):
+        raise CandidateRejected("TMDB ID 有重复节点或子元素，无法确定该使用哪一项")
+    if typed and typed[0].get("type").lower() != "tmdb":
+        raise CandidateRejected("TMDB 节点的 type 属性带有多余空格，请先核对文件")
+    primary = (typed[0].text or "").strip() if typed else ""
+    compatible = (legacy[0].text or "").strip() if legacy else ""
+    for value in (primary, compatible):
+        if value and not re.fullmatch(r"[1-9][0-9]*", value):
+            raise CandidateRejected("NFO 中已有无效的 TMDB ID，请先核对文件")
+    if primary and compatible and primary != compatible:
+        raise CandidateRejected("NFO 中的 TMDB 来源 ID 与兼容字段 tmdbid 不一致")
+    return primary, compatible
+
+
+def _tmdb_pair(markers, nfo_id):
+    if len(markers) == 1 and markers[0] != nfo_id and all(
+            isinstance(v, str) and re.fullmatch(r"[1-9][0-9]{0,31}", v) for v in (markers[0], nfo_id)):
+        return {"path_id": markers[0], "nfo_id": nfo_id}
+    return None
+
+
+def reported_identity_conflict(item):
+    """Old reports have only the saved IDs. The write path must recheck the actual XML."""
+    target = item["target"]
+    if (item.get("conflicts") != [TMDB_CONFLICT] or target["kind"] not in {"movie", "tv"}
+            or target.get("classification_error")):
+        return None
+    if "conflict_set_ids" in item:
+        # New inspections already checked the XML root and duplicate ID elements.
+        return item.get("identity_conflict")
+    local = item.get("local")
+    ids = local.get("ids") if isinstance(local, dict) else None
+    if isinstance(ids, dict):
+        return _tmdb_pair(TMDB_MARKER.findall(target["path"]), ids.get("tmdb"))
+    return None
+
+
+def _tmdb_issue(target, xml):
+    """Return the blocking reason and, only for a single clear mismatch, the two choices."""
+    if target.kind not in {"movie", "tv"} or xml is None:
+        return "", None
+    markers = TMDB_MARKER.findall(target.path)
+    if not markers:
+        return "", None
+    if len(set(markers)) > 1:
+        return "路径中存在不同的 TMDB ID，请先核对路径", None
+    try:
+        primary, compatible = tmdb_ids(xml)
+    except CandidateRejected as exc:
+        return str(exc), None
+    local_id = primary or compatible
+    if not local_id or local_id == markers[0]:
+        return "", None
+    if target.classification_error:
+        return TMDB_CONFLICT, None
+    if xml.tag != ROOT_TAGS[target.kind]:
+        return "NFO 根元素与媒体类型不符，请先核对文件", None
+    if len(markers) != 1:
+        return "路径中有多个 TMDB 标记，请先核对路径", None
+    pair = _tmdb_pair(markers, local_id)
+    if not pair:
+        return "路径或 NFO 的 TMDB ID 不是 1 到 32 位的正整数，请先核对", None
+    return TMDB_CONFLICT, pair
+
+
+def identity_conflict(target, xml):
+    return _tmdb_issue(target, xml)[1]
+
+
+def make_confirmation(target, xml):
+    pair = identity_conflict(target, xml)
+    if not pair:
+        raise ValueError("当前没有可确认的 TMDB ID 冲突")
+    return {**pair, "nfo_path": str(target.nfo()), "ids": identities(xml)}
 
 
 def fallback_parse(path):
@@ -274,12 +356,13 @@ def image_info(data):
 
 
 class Inspector:
-    def __init__(self, config, cache=None, translation=None):
+    def __init__(self, config, cache=None, translation=None, confirmations=None):
         self.config = config
         self.cache = cache if cache is not None else {}
         self._xml = {}
         self._directories = {}
         self.translation = translation
+        self.confirmations = confirmations if confirmations is not None else {}
 
     def listing(self, directory):
         key = str(directory)
@@ -334,8 +417,11 @@ class Inspector:
         return info
 
     def conflict(self, target, xml):
+        return self._conflict_info(target, xml)[0]
+
+    def _conflict_info(self, target, xml):
         if xml is None:
-            return []
+            return [], None
         reasons = []
         if target.kind in {"episode", "season"}:
             for name, expected in [("season", target.season), ("episode", target.episode)]:
@@ -343,12 +429,14 @@ class Inspector:
                 if actual and expected is not None and actual != str(expected):
                     reasons.append(f"{name} 与文件路径不一致")
         # Episode unique IDs identify the episode, not the series: never compare them to series IDs.
-        if target.kind in {"movie", "tv"}:
-            m = re.search(r"(?i)\{tmdb[-=](\d+)\}", target.path)
-            local_id = identities(xml).get("tmdb")
-            if m and local_id and m[1] != local_id:
-                reasons.append("NFO TMDB ID 与路径标记冲突")
-        return reasons
+        reason, pair = _tmdb_issue(target, xml)
+        if pair:
+            saved = self.confirmations.get(target.key)
+            if isinstance(saved, dict) and all(saved.get(k) == v for k, v in make_confirmation(target, xml).items()):
+                return reasons, pair
+        if reason:
+            reasons.append(reason)
+        return reasons, pair
 
     def nfo_matches(self, target, rule, xml, error, candidate=False):
         results = []
@@ -410,7 +498,7 @@ class Inspector:
         if not sets:
             return None
         xml, error = self.xml(target.nfo())
-        conflicts = self.conflict(target, xml)
+        conflicts, pair = self._conflict_info(target, xml)
         if target.classification_error:
             conflicts.append(target.classification_error)
         hits, actions, requirements = [], set(), {}
@@ -524,7 +612,7 @@ class Inspector:
         legacy_files[str(target.directory())] = fingerprint(target.directory())
         if target.kind == "season":
             legacy_files[target.series] = fingerprint(target.series)
-        return {"id": target.key, "target": asdict(target), "hits": hits, "remaining_hits": hits,
+        item = {"id": target.key, "target": asdict(target), "hits": hits, "remaining_hits": hits,
                 "translation": translation_plan, "translation_conflict": translation_conflict,
                 "actions": sorted(actions), "remaining_assets": sorted(actions),
                 "conflicts": conflicts, "stable": stable,
@@ -537,3 +625,8 @@ class Inspector:
                     "plot": xml.findtext("plot", "").strip() if xml is not None else "",
                     "tagline": xml.findtext("tagline", "").strip() if xml is not None else "",
                     "ids": identities(xml)}}
+        if conflicts or pair:
+            item["conflict_set_ids"] = [s.id for s in sets]
+        if pair:
+            item["identity_conflict" if conflicts else "identity_confirmation"] = pair
+        return item
